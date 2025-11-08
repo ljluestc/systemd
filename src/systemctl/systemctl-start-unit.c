@@ -51,6 +51,47 @@ static const char *verb_to_job_type(const char *verb) {
        return "start";
 }
 
+/* Check if an operation would be a no-op based on the unit's current state.
+ * This allows us to skip polkit authentication when the operation wouldn't do anything. */
+static int operation_would_be_nop(sd_bus *bus, const char *job_type, const char *name) {
+        UnitActiveState state;
+        int r;
+
+        assert(bus);
+        assert(job_type);
+        assert(name);
+
+        /* Check the unit's current state (this is an unprivileged operation) */
+        r = get_state_one_unit(bus, name, &state);
+        if (r < 0) {
+                /* If we can't get the state (e.g., unit doesn't exist), we can't skip auth */
+                return 0;
+        }
+
+        /* Determine if the operation would be a no-op based on the job type */
+        if (streq(job_type, "start")) {
+                /* Start is a no-op if the unit is already active or reloading */
+                return IN_SET(state, UNIT_ACTIVE, UNIT_RELOADING) ? 1 : 0;
+        } else if (streq(job_type, "stop")) {
+                /* Stop is a no-op if the unit is already inactive or failed */
+                return IN_SET(state, UNIT_INACTIVE, UNIT_FAILED) ? 1 : 0;
+        } else if (streq(job_type, "reload")) {
+                /* Reload is a no-op if the unit is not active (will return ENOEXEC) */
+                return (state != UNIT_ACTIVE && state != UNIT_RELOADING) ? 1 : 0;
+        } else if (streq(job_type, "try-restart")) {
+                /* Try-restart is a no-op if the unit is not active or reloading */
+                return !IN_SET(state, UNIT_ACTIVE, UNIT_RELOADING) ? 1 : 0;
+        } else if (streq(job_type, "reload-or-restart")) {
+                /* Reload-or-restart: if active, reload; if not active, start. So it's never a no-op. */
+                return 0;
+        } else if (streq(job_type, "reload-or-try-restart")) {
+                /* Reload-or-try-restart: if active, reload; if not active, try-restart (no-op). So it's a no-op if not active. */
+                return !IN_SET(state, UNIT_ACTIVE, UNIT_RELOADING) ? 1 : 0;
+        }
+        /* For "restart" and other operations, it's never a no-op */
+        return 0;
+}
+
 static int start_unit_one(
                 sd_bus *bus,
                 const char *method,    /* When using classic per-job bus methods */
@@ -370,6 +411,14 @@ int verb_start(int argc, char *argv[], void *userdata) {
         else
                 STRV_FOREACH(name, names) {
                         _cleanup_(sd_bus_error_free) sd_bus_error error = SD_BUS_ERROR_NULL;
+
+                        /* Check if the operation would be a no-op before calling start_unit_one.
+                         * This allows us to skip polkit authentication when the operation wouldn't do anything. */
+                        if (operation_would_be_nop(bus, job_type, *name) > 0) {
+                                log_debug("Skipping %s for %s: operation would be a no-op", job_type, *name);
+                                /* Operation is a no-op, skip the D-Bus call (which would trigger authentication) */
+                                continue;
+                        }
 
                         r = start_unit_one(bus, method, job_type, *name, mode, &error, w, wu);
                         if (ret == EXIT_SUCCESS && r < 0)
