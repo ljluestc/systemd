@@ -1914,10 +1914,32 @@ static Directory* directory_free(Directory *d) {
                 return NULL;
 
         if (d->journal) {
-                if (d->wd > 0 &&
-                    hashmap_remove_value(d->journal->directories_by_wd, INT_TO_PTR(d->wd), d) &&
-                    d->journal->inotify_fd >= 0)
-                        (void) inotify_rm_watch(d->journal->inotify_fd, d->wd);
+                if (d->wd > 0) {
+                        bool should_remove_watch = false;
+                        Directory *other = NULL;
+
+                        /* Check if this Directory entry is in the hashmap. If it is, we need to check
+                         * if there are other Directory entries with the same wd before removing the watch. */
+                        if (hashmap_remove_value(d->journal->directories_by_wd, INT_TO_PTR(d->wd), d)) {
+                                /* This entry was in the hashmap. Check if there are other Directory entries
+                                 * with the same wd (e.g., when /var/log is a symlink to /run/log). */
+                                HASHMAP_FOREACH(other, d->journal->directories_by_path) {
+                                        if (other != d && other->wd == d->wd) {
+                                                /* Found another Directory entry with the same wd. Don't remove
+                                                 * the watch, but add the other entry to the hashmap so it can
+                                                 * handle future inotify events. */
+                                                (void) hashmap_put(d->journal->directories_by_wd, INT_TO_PTR(d->wd), other);
+                                                should_remove_watch = false;
+                                                break;
+                                        }
+                                }
+                                if (!other)
+                                        should_remove_watch = true;
+                        }
+
+                        if (should_remove_watch && d->journal->inotify_fd >= 0)
+                                (void) inotify_rm_watch(d->journal->inotify_fd, d->wd);
+                }
 
                 if (d->path)
                         hashmap_remove_value(d->journal->directories_by_path, d->path, d);
@@ -2045,13 +2067,17 @@ static void directory_watch(sd_journal *j, Directory *m, int fd, uint32_t mask) 
 
         r = hashmap_ensure_put(&j->directories_by_wd, &directories_by_wd_hash_ops, INT_TO_PTR(m->wd), m);
         if (r < 0) {
-                if (r == -EEXIST)
-                        log_debug_errno(r, "Directory '%s' already being watched under a different path, ignoring: %m", m->path);
-                else {
+                if (r == -EEXIST) {
+                        /* The same directory is already being watched (e.g., /var/log is a symlink to /run/log).
+                         * Keep the watch descriptor since the watch is already active. The cleanup logic in
+                         * directory_free() will handle it correctly - if this Directory entry is not in the
+                         * hashmap, hashmap_remove_value() will return false and won't remove the watch. */
+                        log_debug_errno(r, "Directory '%s' already being watched under a different path, keeping watch: %m", m->path);
+                } else {
                         log_debug_errno(r, "Failed to add watch for journal directory '%s' to hashmap, ignoring: %m", m->path);
                         (void) inotify_rm_watch(j->inotify_fd, m->wd);
+                        m->wd = -1;
                 }
-                m->wd = -1;
         }
 }
 
